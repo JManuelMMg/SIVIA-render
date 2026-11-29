@@ -12,6 +12,8 @@ Extiende smn_server.py (clima SMN, GOES, radar, INEGI, SSN, USGS; sin cambios) c
   GET  /api/camara/candidatos, /vehiculos detecciones de cámara y vehículos activos para el tablero (con sesión)
   GET  /api/camara/vista?v=GDL-01        último cuadro que vio esa cámara, con los recuadros (con sesión)
   GET  /api/camara/modelo.onnx           detector YOLO11s v9 para la cámara del navegador (con sesión)
+  POST /api/inferencia                   una foto -> el modelo corre en el servidor -> candidatos pendientes
+                                         (token del vehículo o sesión de operador/admin); GET /api/inferencia/estado
   (las POST de cámara aceptan también la sesión de un operador o admin: cámara del celular o laptop)
   GET  /api/bd/estado                  conexión y conteos
   GET  /api/candidatos                 {id: estado} de los candidatos del modelo
@@ -69,6 +71,7 @@ import camaras  # noqa: E402
 import turnado  # noqa: E402
 import recorrido_demo  # noqa: E402
 import reportes  # noqa: E402
+import inferencia  # noqa: E402
 
 DB = os.environ.get("DATABASE_URL")
 BUCKET = os.environ.get("BUCKET", "reportbucket")
@@ -415,32 +418,89 @@ class Handler(smn_server.Handler):
         if 0 < n <= maximo:
             self.rfile.read(n)
 
-    def _rechazo(self, obj, codigo):
-        self._descarta_cuerpo()
-        return self._json(obj, codigo)
+    def _rechazo(self, obj, codigo, maximo=1_400_000):
+        self._descarta_cuerpo(maximo)
+        self._json(obj, codigo)
+        return None
 
-    def _post_camara(self, ruta):
-        """Detecciones y posición de las cámaras. Dos formas de entrar:
+    def _quien_envia(self, prefijo="MOVIL", maximo=1_400_000):
+        """Quién manda fotos o detecciones. Dos formas de entrar:
         - equipo del vehículo: token de dispositivo (CAMARA_TOKENS) en Authorization;
-        - cámara del navegador: una persona con sesión de operador o admin usa su celular o laptop
-          (el vehículo se llama MOVIL-<usuario>; se verifica el encabezado Origin)."""
+        - una persona con sesión de operador o admin desde su celular o laptop (el "vehículo" se llama
+          <prefijo>-<usuario>; se verifica el encabezado Origin).
+        Devuelve el nombre del vehículo, o None si ya respondió con el rechazo."""
         if self.headers.get("Authorization"):
             if not camaras.tokens():
-                return self._rechazo({"ok": False, "error": "cámaras no configuradas (CAMARA_TOKENS)"}, 503)
+                return self._rechazo({"ok": False, "error": "cámaras no configuradas (CAMARA_TOKENS)"}, 503, maximo)
             veh = camaras.autentica(self.headers.get("Authorization"))
             if not veh:
-                return self._rechazo({"ok": False, "error": "token de cámara inválido"}, 401)
+                return self._rechazo({"ok": False, "error": "token de cámara inválido"}, 401, maximo)
         else:
             sesion = self._sesion() if SECRETO else {"u": "local", "r": "admin"}
             if not sesion:
-                return self._rechazo({"ok": False, "login": True, "error": "inicia sesión"}, 401)
+                return self._rechazo({"ok": False, "login": True, "error": "inicia sesión"}, 401, maximo)
             if sesion.get("r") not in ("operador", "admin"):
-                return self._rechazo({"ok": False, "error": "solo operador o admin pueden transmitir con su cámara"}, 403)
+                return self._rechazo({"ok": False, "error": "solo operador o admin pueden enviar fotos o detecciones"},
+                                     403, maximo)
             if SECRETO and urlsplit(self.headers.get("Origin") or "").netloc != self.headers.get("Host"):
-                return self._rechazo({"ok": False, "error": "origen no permitido"}, 403)
-            veh = camaras.vehiculo_de(sesion["u"])
+                return self._rechazo({"ok": False, "error": "origen no permitido"}, 403, maximo)
+            veh = prefijo + camaras.vehiculo_de(sesion["u"])[len("MOVIL"):]
         if not camaras.ritmo_ok(veh):
-            return self._rechazo({"ok": False, "error": "demasiados envíos; espera un momento"}, 429)
+            return self._rechazo({"ok": False, "error": "demasiados envíos; espera un momento"}, 429, maximo)
+        return veh
+
+    def _post_inferencia(self):
+        """Una foto -> el modelo corre AQUÍ (en el servidor) -> cada falla se registra como la de una cámara.
+        JSON: {"imagen_b64": JPEG o PNG (hasta 6 MB), "lat", "lng" (opcionales si la foto trae GPS en el EXIF),
+               "registrar": true (false = solo analizar)}"""
+        maximo = 8_500_000
+        veh = self._quien_envia("FOTO", maximo)
+        if veh is None:
+            return None
+        try:
+            datos = self._cuerpo_grande(maximo)
+            try:
+                crudo = base64.b64decode(str(datos.get("imagen_b64") or ""), validate=True)
+            except (ValueError, TypeError):
+                raise inferencia.ErrorInferencia("foto inválida")
+            if not crudo:
+                raise inferencia.ErrorInferencia("falta la foto")
+            if len(crudo) > 6_000_000:
+                raise inferencia.ErrorInferencia("la foto pasa de 6 MB", 413)
+            img, dets, ms, gps = inferencia.analizar(crudo)
+            if datos.get("lat") not in (None, "") and datos.get("lng") not in (None, ""):
+                la, ln = float(datos["lat"]), float(datos["lng"])
+            elif gps:
+                la, ln = gps
+            else:
+                la = ln = None
+            registradas = []
+            if dets and datos.get("registrar", True) is not False:
+                if la is None:
+                    raise inferencia.ErrorInferencia("falta la ubicación: manda lat y lng o una foto con GPS")
+                if not DB:
+                    raise inferencia.ErrorInferencia("sin base de datos (DATABASE_URL)", 503)
+                with con() as c:
+                    for d in dets:
+                        r = camaras.registra(c, dict(d, lat=la, lng=ln, modelo="yolo11s_v9_servidor",
+                                                     imagen_b64=inferencia.b64(inferencia.dibuja(img, [d]))),
+                                             veh, s3(), BUCKET)
+                        registradas.append(dict(r, clase=d["clase"]))
+            return self._json({"ok": True, "ms": ms, "vehiculo": veh, "detecciones": dets, "registradas": registradas,
+                               "lat": la, "lng": ln, "gps_de_foto": bool(gps) and la == gps[0],
+                               "vista_b64": inferencia.b64(inferencia.dibuja(img, dets, ancho=960, calidad=72))})
+        except (inferencia.ErrorInferencia, camaras.ErrorCamara) as e:
+            return self._json({"ok": False, "error": str(e)}, e.codigo)
+        except (TypeError, ValueError):
+            return self._json({"ok": False, "error": "dato inválido"}, 400)
+        except Exception as e:
+            return self._json({"ok": False, "error": type(e).__name__}, 502)
+
+    def _post_camara(self, ruta):
+        """Detecciones y posición de las cámaras (token del vehículo o sesión de operador/admin)."""
+        veh = self._quien_envia()
+        if veh is None:
+            return None
         try:
             datos = self._cuerpo_grande()
             if ruta == "/api/camara/posicion":
@@ -748,6 +808,8 @@ class Handler(smn_server.Handler):
                     return self._json({"ok": True, "candidatos": camaras.lista(c, WEB)})
             except Exception as e:
                 return self._json({"ok": False, "error": type(e).__name__}, 502)
+        if ruta == "/api/inferencia/estado":
+            return self._json({"ok": True, "disponible": inferencia.disponible(), "cargado": inferencia.cargado()})
         if ruta == "/api/sesion":
             s = self.sesion or {}
             return self._json({"ok": True, "login": bool(SECRETO), "correo": s.get("u"), "nombre": s.get("n"),
@@ -884,6 +946,8 @@ class Handler(smn_server.Handler):
             return self._login()
         if u.path.startswith("/api/camara/"):
             return self._post_camara(u.path)
+        if u.path == "/api/inferencia":
+            return self._post_inferencia()
         if u.path.startswith(("/api/admin/", "/api/cuenta/")):
             if self._protegido(u.path):
                 return None
