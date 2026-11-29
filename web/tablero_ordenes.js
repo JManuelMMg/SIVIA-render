@@ -158,10 +158,30 @@
   /* ---------- bandeja de órdenes turnadas (pestaña Órdenes) ---------- */
   const caja = document.createElement("section");
   caja.className = "ot-bandeja";
+  const hoy = new Date(), hace30 = new Date(Date.now() - 30 * 864e5);
+  const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   caja.innerHTML = `<div class="ot-bandeja-cab"><h3>Órdenes turnadas a dependencias</h3><span class="ot-bandeja-res"></span></div>
+    <div class="ot-docs" role="group" aria-label="Reportes de órdenes">
+      <label>Del<input type="date" name="desde" value="${iso(hace30)}"></label>
+      <label>al<input type="date" name="hasta" value="${iso(hoy)}"></label>
+      <a class="ot-doc" data-reporte="dependencias" href="#" download>Reporte del periodo (Word)</a>
+      <a class="ot-doc" data-reporte="ordenes" href="#" download>Exportar a Excel</a>
+    </div>
     <div class="ot-bandeja-lista"><p class="ot-vacio">Aún no hay órdenes turnadas. Confirma un candidato en Validación IA para crear la primera.</p></div>`;
   paneOrdenes.querySelector(".intro").after(caja);
   const bLista = caja.querySelector(".ot-bandeja-lista"), bRes = caja.querySelector(".ot-bandeja-res");
+
+  /* reportes: usan la dependencia elegida en el filtro y el periodo (una dependencia solo recibe lo suyo) */
+  function ligasReporte() {
+    const filtro = document.getElementById("filtroDependencia");
+    const dep = filtro && filtro.value && filtro.value !== "Todas" ? filtro.value : "";
+    const desde = caja.querySelector("[name=desde]").value, hasta = caja.querySelector("[name=hasta]").value;
+    caja.querySelector('[data-reporte="dependencias"]').href =
+      `/api/reportes/dependencias.docx?${new URLSearchParams({ dependencia: dep, desde, hasta })}`;
+    caja.querySelector('[data-reporte="ordenes"]').href = `/api/reportes/ordenes.csv?${new URLSearchParams({ dependencia: dep })}`;
+  }
+  caja.querySelectorAll(".ot-docs input").forEach(i => i.addEventListener("change", ligasReporte));
+  ligasReporte();
 
   function pintaBandeja() {
     const filtro = document.getElementById("filtroDependencia");
@@ -180,13 +200,15 @@
           ${o.vencida ? '<span class="ot-vencida">Vencida</span>' : ""}</div>
         <div class="ot-fila-b"><strong>${esc(o.hallazgo)}</strong> · ${esc(o.institucion || o.ubicacion || "Vía pública")}
           <div class="ot-meta">${esc(o.dependencia)} · atender antes del ${limite.toLocaleDateString("es-MX", { day: "numeric", month: "short" })}</div>
-          <div class="ot-meta">${esc(o.accion)}</div></div>
+          <div class="ot-meta">${esc(o.accion)}</div>
+          <div class="ot-fila-docs"><a class="ot-doc" href="/api/reportes/oficio/${encodeURIComponent(o.id)}.docx" download>Oficio de turnado</a>
+            ${o.estado === "resuelta" ? `<a class="ot-doc" href="/api/reportes/constancia/${encodeURIComponent(o.id)}.docx" download>Constancia de atención</a>` : ""}</div></div>
         <label class="ot-estado"><span class="ot-sr">Estado de ${esc(o.folio)}</span>
           <select>${ESTADOS.map(([v, t]) => `<option value="${v}"${v === o.estado ? " selected" : ""}>${t}</option>`).join("")}</select></label>
       </article>`;
     }).join("");
     bLista.querySelectorAll(".ot-fila").forEach(fila => {
-      fila.addEventListener("click", e => { if (!e.target.closest("select, label") && typeof focusMarker === "function") focusMarker(fila.dataset.cand); });
+      fila.addEventListener("click", e => { if (!e.target.closest("select, label, a") && typeof focusMarker === "function") focusMarker(fila.dataset.cand); });
       const sel = fila.querySelector("select");
       sel.addEventListener("change", async () => {
         const previo = turnadas.find(o => o.id === fila.dataset.id).estado;
@@ -218,7 +240,7 @@
     } catch (_) { /* sin base de datos */ }
   }
   const filtro = document.getElementById("filtroDependencia");
-  if (filtro) filtro.addEventListener("change", pintaBandeja);
+  if (filtro) filtro.addEventListener("change", () => { pintaBandeja(); ligasReporte(); });
   bandeja();
   setInterval(bandeja, 30000);
 })();

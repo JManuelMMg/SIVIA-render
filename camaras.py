@@ -214,6 +214,15 @@ def registra(c, datos, vehiculo, cliente_s3, bucket):
         raise ErrorCamara("confianza fuera de rango")
     caja = datos.get("caja")
     caja = json.dumps([round(float(v), 4) for v in caja][:4]) if isinstance(caja, list) else None
+    # la foto se valida antes de todo: una falla repetida tampoco puede llegar con una imagen corrupta
+    crudo = None
+    if datos.get("imagen_b64"):
+        try:
+            crudo = base64.b64decode(datos["imagen_b64"], validate=True)
+        except (ValueError, TypeError):
+            raise ErrorCamara("imagen inválida")
+        if len(crudo) > MAX_FOTO or crudo[:3] != b"\xff\xd8\xff":
+            raise ErrorCamara("la imagen debe ser JPEG de 900 KB o menos")
 
     # ¿ya se vio esta falla? (misma clase, 15 m, 12 h, aún sin revisar)
     previas = c.execute(
@@ -232,17 +241,9 @@ def registra(c, datos, vehiculo, cliente_s3, bucket):
     sufijo = uuid.uuid4().hex[:12]
     cand_id, archivo = f"cam_{sufijo}", f"cam_{sufijo}.jpg"
     llave = None
-    foto = datos.get("imagen_b64")
-    if foto:
-        try:
-            crudo = base64.b64decode(foto, validate=True)
-        except (ValueError, TypeError):
-            raise ErrorCamara("imagen inválida")
-        if len(crudo) > MAX_FOTO or crudo[:3] != b"\xff\xd8\xff":
-            raise ErrorCamara("la imagen debe ser JPEG de 900 KB o menos")
-        if cliente_s3:
-            llave = f"evidencias/camara/{time.strftime('%Y-%m-%d')}/{archivo}"
-            cliente_s3.put_object(Bucket=bucket, Key=llave, Body=crudo, ContentType="image/jpeg")
+    if crudo and cliente_s3:
+        llave = f"evidencias/camara/{time.strftime('%Y-%m-%d')}/{archivo}"
+        cliente_s3.put_object(Bucket=bucket, Key=llave, Body=crudo, ContentType="image/jpeg")
     c.execute("INSERT INTO imagenes (archivo, institucion_id, fuente, fecha_captura, lat, lng, autor, bucket_key) "
               "VALUES (%s, %s, 'camara_propia', %s, %s, %s, %s, %s)",
               (archivo, inst_id, time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() - 6 * 3600)), la, ln, f"Cámara {vehiculo}", llave))

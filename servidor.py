@@ -21,6 +21,9 @@ Extiende smn_server.py (clima SMN, GOES, radar, INEGI, SSN, USGS; sin cambios) c
   POST /api/ordenes/nueva              formulario de la validación: confirma el candidato y turna su orden (operador, admin)
   GET  /api/ordenes/turnadas           órdenes creadas desde la validación (el rol "dependencia" ve solo las suyas)
   GET  /api/evidencia/<archivo>        redirige a una liga firmada del bucket (si está configurado)
+  GET  /api/reportes/oficio/<id>.docx, /constancia/<id>.docx   oficio de turnado y constancia de atención (Word)
+  GET  /api/reportes/dependencias.docx, /ordenes.csv           reporte por dependencia y exportación a Excel
+       (el rol "dependencia" solo obtiene los documentos de sus órdenes)
 
 Seguridad (se activa al definir SESION_SECRETO; en Render es obligatorio):
   - La pantalla de inicio (/) es pública; el tablero (/tablero) y los datos exigen sesión. Solo entran cuentas con
@@ -65,6 +68,7 @@ import admin  # noqa: E402
 import camaras  # noqa: E402
 import turnado  # noqa: E402
 import recorrido_demo  # noqa: E402
+import reportes  # noqa: E402
 
 DB = os.environ.get("DATABASE_URL")
 BUCKET = os.environ.get("BUCKET", "reportbucket")
@@ -401,6 +405,20 @@ class Handler(smn_server.Handler):
         except ValueError:
             raise camaras.ErrorCamara("JSON inválido")
 
+    def _descarta_cuerpo(self, maximo=1_400_000):
+        """Lee y tira el cuerpo antes de rechazar: si se responde sin leerlo, Windows corta la conexión y la
+        cámara ve un error de red en lugar del mensaje (token inválido, sesión, etc.)."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if 0 < n <= maximo:
+            self.rfile.read(n)
+
+    def _rechazo(self, obj, codigo):
+        self._descarta_cuerpo()
+        return self._json(obj, codigo)
+
     def _post_camara(self, ruta):
         """Detecciones y posición de las cámaras. Dos formas de entrar:
         - equipo del vehículo: token de dispositivo (CAMARA_TOKENS) en Authorization;
@@ -408,21 +426,21 @@ class Handler(smn_server.Handler):
           (el vehículo se llama MOVIL-<usuario>; se verifica el encabezado Origin)."""
         if self.headers.get("Authorization"):
             if not camaras.tokens():
-                return self._json({"ok": False, "error": "cámaras no configuradas (CAMARA_TOKENS)"}, 503)
+                return self._rechazo({"ok": False, "error": "cámaras no configuradas (CAMARA_TOKENS)"}, 503)
             veh = camaras.autentica(self.headers.get("Authorization"))
             if not veh:
-                return self._json({"ok": False, "error": "token de cámara inválido"}, 401)
+                return self._rechazo({"ok": False, "error": "token de cámara inválido"}, 401)
         else:
             sesion = self._sesion() if SECRETO else {"u": "local", "r": "admin"}
             if not sesion:
-                return self._json({"ok": False, "login": True, "error": "inicia sesión"}, 401)
+                return self._rechazo({"ok": False, "login": True, "error": "inicia sesión"}, 401)
             if sesion.get("r") not in ("operador", "admin"):
-                return self._json({"ok": False, "error": "solo operador o admin pueden transmitir con su cámara"}, 403)
+                return self._rechazo({"ok": False, "error": "solo operador o admin pueden transmitir con su cámara"}, 403)
             if SECRETO and urlsplit(self.headers.get("Origin") or "").netloc != self.headers.get("Host"):
-                return self._json({"ok": False, "error": "origen no permitido"}, 403)
+                return self._rechazo({"ok": False, "error": "origen no permitido"}, 403)
             veh = camaras.vehiculo_de(sesion["u"])
         if not camaras.ritmo_ok(veh):
-            return self._json({"ok": False, "error": "demasiados envíos; espera un momento"}, 429)
+            return self._rechazo({"ok": False, "error": "demasiados envíos; espera un momento"}, 429)
         try:
             datos = self._cuerpo_grande()
             if ruta == "/api/camara/posicion":
@@ -734,7 +752,7 @@ class Handler(smn_server.Handler):
             s = self.sesion or {}
             return self._json({"ok": True, "login": bool(SECRETO), "correo": s.get("u"), "nombre": s.get("n"),
                                "rol": s.get("r", "admin" if not SECRETO else None), "dependencia": s.get("d")})
-        if not ruta.startswith(("/api/bd/", "/api/candidatos", "/api/ordenes", "/api/evidencia/")):
+        if not ruta.startswith(("/api/bd/", "/api/candidatos", "/api/ordenes", "/api/evidencia/", "/api/reportes/")):
             if ruta == "/api/limites":
                 lim = limites_inegi()
                 gz = "gzip" in (self.headers.get("Accept-Encoding") or "")
@@ -757,6 +775,8 @@ class Handler(smn_server.Handler):
             return super().do_GET()
         if not DB:
             return self._json({"ok": False, "error": "sin base de datos (DATABASE_URL)"}, 503)
+        if ruta.startswith("/api/reportes/"):
+            return self._reporte(ruta, u.query)
         try:
             if ruta == "/api/bd/estado":
                 with con() as c:
@@ -802,6 +822,61 @@ class Handler(smn_server.Handler):
         except Exception as e:  # la base no responde: el tablero sigue con el navegador
             return self._json({"ok": False, "error": type(e).__name__}, 502)
         return self._json({"ok": False, "error": "ruta desconocida"}, 404)
+
+    def _archivo(self, cuerpo, tipo, nombre):
+        self.send_response(200)
+        self.send_header("Content-Type", tipo)
+        self.send_header("Content-Disposition", f'attachment; filename="{nombre}"')
+        self.send_header("Content-Length", str(len(cuerpo)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(cuerpo)
+
+    def _reporte(self, ruta, consulta):
+        """Oficios, constancias y reportes en Word, y exportación CSV. Una dependencia solo obtiene los suyos.
+          /api/reportes/oficio/<id>.docx       oficio de turnado de una orden
+          /api/reportes/constancia/<id>.docx   constancia de atención (orden resuelta)
+          /api/reportes/dependencias.docx?dependencia=&desde=AAAA-MM-DD&hasta=AAAA-MM-DD
+          /api/reportes/ordenes.csv?dependencia=&estado="""
+        q = {k: v[0] for k, v in parse_qs(consulta).items()}
+        rol = self.sesion["r"] if self.sesion else "admin"
+        usuario = self.sesion["u"] if self.sesion else "local"
+        propia = self.sesion.get("d") if rol == "dependencia" else None
+        dep = propia or (q.get("dependencia") or None)
+        if dep in ("Todas", "todas"):
+            dep = None
+        logo = WEB / "logo_claro.png"
+        docx_tipo = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        m = re.match(r"^/api/reportes/(oficio|constancia)/([^/]+)\.docx$", ruta)
+        try:
+            with con() as c:
+                if m:
+                    oid = unquote(m.group(2))
+                    if not ID_OK.match(oid):
+                        return self._json({"ok": False, "error": "orden inválida"}, 400)
+                    if m.group(1) == "oficio":
+                        o, cuerpo = reportes.oficio(c, oid, logo, Path(smn_server.ROOT) / "img", s3(), BUCKET, propia)
+                    else:
+                        o, cuerpo = reportes.constancia(c, oid, logo, propia)
+                    nombre = f"{'Oficio' if m.group(1) == 'oficio' else 'Constancia'}_{o['folio']}.docx"
+                    registro = o["folio"]
+                    tipo = docx_tipo
+                elif ruta == "/api/reportes/dependencias.docx":
+                    _, cuerpo = reportes.por_dependencia(c, dep, q.get("desde"), q.get("hasta"), logo)
+                    nombre = f"Reporte_ordenes_{time.strftime('%Y-%m-%d')}.docx"
+                    registro, tipo = dep or "todas", docx_tipo
+                elif ruta == "/api/reportes/ordenes.csv":
+                    _, cuerpo = reportes.csv_ordenes(c, dep, q.get("estado") or None)
+                    nombre = f"Ordenes_SIVIA_{time.strftime('%Y-%m-%d')}.csv"
+                    registro, tipo = dep or "todas", "text/csv; charset=utf-8"
+                else:
+                    return self._json({"ok": False, "error": "ruta desconocida"}, 404)
+        except reportes.ErrorReporte as e:
+            return self._json({"ok": False, "error": str(e)}, e.codigo)
+        except Exception as e:
+            return self._json({"ok": False, "error": type(e).__name__}, 502)
+        bitacora("reportes", registro, ruta.split("/")[3].split(".")[0], usuario, nombre)
+        return self._archivo(cuerpo, tipo, nombre)
 
     def do_POST(self):
         u = urlsplit(self.path)
